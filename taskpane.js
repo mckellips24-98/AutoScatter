@@ -1,10 +1,13 @@
 /* ============================================================
-   AutoScatter v1.3
+   AutoScatter v1.3.2
    Features (cumulative):
    v1.1: sheet-aware output, no forced date format, no connector lines.
    v1.2: smart Y padding, darker borders, gridlines, no chart frame.
    v1.3: marker size override, zero filter, statistics summary,
          reference lines, per-series trendlines, copy chart as image.
+   v1.3.1: nice round Y-axis, post-trendline line re-suppression,
+           defensive stats block.
+   v1.3.2: per-series "Connect points with line" toggle (off by default).
    ============================================================ */
 
 const PALETTE = [
@@ -13,7 +16,6 @@ const PALETTE = [
   "#EA580C", "#4F46E5", "#0D9488", "#BE185D"
 ];
 
-// Slightly muted palette for reference / spec lines
 const REF_LINE_PALETTE = [
   "#374151", "#DC2626", "#059669", "#D97706",
   "#7C3AED", "#2563EB", "#DB2777", "#0891B2",
@@ -43,7 +45,6 @@ function initUI() {
     btn.addEventListener("click", () => toggleLabelBinding(btn));
   });
 
-  // Close any open ref-line color popups when clicking elsewhere
   document.addEventListener("click", (e) => {
     document.querySelectorAll(".qs-refline-color-popup").forEach(p => {
       if (p.style.display !== "none" && !p.parentElement.contains(e.target)) {
@@ -136,7 +137,6 @@ function addRefLineRow() {
 
   colorBtn.addEventListener("click", (e) => {
     e.stopPropagation();
-    // Close other popups
     document.querySelectorAll(".qs-refline-color-popup").forEach(p => {
       if (p !== popup) p.style.display = "none";
     });
@@ -254,7 +254,7 @@ async function toggleLabelBindingNode(btn, input) {
 }
 
 /* ============================================================
-   Helpers — address parsing, color math, sheet management
+   Helpers
    ============================================================ */
 function parseSheetName(address) {
   if (!address) return null;
@@ -295,6 +295,25 @@ function getAutoMarkerSize(pointCount) {
   return 3;
 }
 
+function niceAxisBounds(dataMin, dataMax) {
+  if (!isFinite(dataMin) || !isFinite(dataMax) || dataMax <= dataMin) {
+    return { min: dataMin, max: dataMax, majorUnit: 1 };
+  }
+  const range = dataMax - dataMin;
+  const roughStep = range / 6;
+  const pow10 = Math.pow(10, Math.floor(Math.log10(roughStep)));
+  const norm = roughStep / pow10;
+  let niceMult;
+  if (norm < 1.5)      niceMult = 1;
+  else if (norm < 3.5) niceMult = 2;
+  else if (norm < 7.5) niceMult = 5;
+  else                 niceMult = 10;
+  const step = niceMult * pow10;
+  const niceMin = Math.floor(dataMin / step) * step;
+  const niceMax = Math.ceil(dataMax / step) * step;
+  return { min: niceMin, max: niceMax, majorUnit: step };
+}
+
 async function resolveLabel(context, fieldId) {
   const input = document.getElementById(fieldId);
   if (labelBindings[fieldId]) {
@@ -308,7 +327,6 @@ async function resolveLabel(context, fieldId) {
   return input.value.trim();
 }
 
-/* Ensure the hidden helper sheet exists and is empty */
 async function ensureHelperSheet(context) {
   const sheets = context.workbook.worksheets;
   sheets.load("items/name");
@@ -318,7 +336,6 @@ async function ensureHelperSheet(context) {
   if (!helper) {
     helper = sheets.add(HELPER_SHEET);
   } else {
-    // Clear old data
     const used = helper.getUsedRangeOrNullObject();
     used.load("isNullObject");
     await context.sync();
@@ -329,7 +346,6 @@ async function ensureHelperSheet(context) {
   return helper;
 }
 
-/* Column index → letter (0 → A, 25 → Z, 26 → AA, ...) */
 function colLetter(n) {
   let s = "";
   n = n + 1;
@@ -339,6 +355,14 @@ function colLetter(n) {
     n = Math.floor((n - 1) / 26);
   }
   return s;
+}
+
+function colIndex(letters) {
+  let n = 0;
+  for (let i = 0; i < letters.length; i++) {
+    n = n * 26 + (letters.charCodeAt(i) - 64);
+  }
+  return n - 1;
 }
 
 /* ============================================================
@@ -366,9 +390,6 @@ function fmtNum(v) {
   return v.toFixed(2);
 }
 
-/* ============================================================
-   Trendline type mapping
-   ============================================================ */
 function mapTrendlineType(t) {
   switch (t) {
     case "linear":      return Excel.ChartTrendlineType.linear;
@@ -390,8 +411,22 @@ function mapMarkerStyle(name) {
   }
 }
 
+/* Helper: apply the desired connector-line state to a series */
+function applySeriesLineState(series, wantsLine, color) {
+  if (!wantsLine) {
+    try { series.format.line.lineStyle = Excel.ChartLineStyle.none; } catch (e) {}
+    try { series.format.line.visible = false; } catch (e) {}
+    try { series.format.line.weight = 0; } catch (e) {}
+  } else {
+    try { series.format.line.visible = true; } catch (e) {}
+    try { series.format.line.color = color; } catch (e) {}
+    try { series.format.line.weight = 1; } catch (e) {}
+    try { series.format.line.lineStyle = Excel.ChartLineStyle.continuous; } catch (e) {}
+  }
+}
+
 /* ============================================================
-   THE BIG ONE — create the chart
+   Create the chart
    ============================================================ */
 async function createChart() {
   const status = document.getElementById("status");
@@ -403,7 +438,6 @@ async function createChart() {
   const seriesNodes = [...document.querySelectorAll("#seriesList .qs-series")];
   if (seriesNodes.length === 0) { showStatus("Add at least one series.", "error"); return; }
 
-  // Gather series specs
   const specs = seriesNodes.map((node, i) => ({
     name: node.querySelector(".qs-series-name").value.trim() || ("Series " + (i + 1)),
     nameBindAddr: node.querySelector(".qs-series-name").dataset.bindAddress || null,
@@ -413,7 +447,8 @@ async function createChart() {
             ? node.querySelector(".qs-color-swatch.selected").dataset.color
             : PALETTE[i % PALETTE.length],
     marker: node.querySelector(".qs-marker").value,
-    trendline: node.querySelector(".qs-trendline").value
+    trendline: node.querySelector(".qs-trendline").value,
+    connectLines: node.querySelector(".qs-connect-points").checked
   }));
 
   for (const s of specs) {
@@ -423,7 +458,6 @@ async function createChart() {
     }
   }
 
-  // Gather reference line specs
   const refSpecs = [...document.querySelectorAll("#refLinesList .qs-refline")]
     .map(n => ({
       label: n.querySelector(".qs-refline-label").value.trim(),
@@ -432,18 +466,18 @@ async function createChart() {
     }))
     .filter(r => r.label && !isNaN(r.value));
 
-  // Read settings
   const markerSizeOverride = document.getElementById("selMarkerSize").value;
   const filterZeros = document.getElementById("chkFilterZeros").checked;
   const filterThreshold = parseFloat(document.getElementById("txtFilterThreshold").value);
   const showStats = document.getElementById("chkShowStats").checked;
+
+  let statsRow = null;
 
   try {
     await Excel.run(async (context) => {
       const outputSheet = getSheetFromAddress(context, outputAddr);
       outputSheet.load("name");
 
-      // Resolve bound series names
       for (const s of specs) {
         if (s.nameBindAddr) {
           const nameSheet = getSheetFromAddress(context, s.nameBindAddr);
@@ -458,7 +492,7 @@ async function createChart() {
       const xLabel = await resolveLabel(context, "txtXLabel");
       const yLabel = await resolveLabel(context, "txtYLabel");
 
-      /* -------- PRE-PASS: load all X + Y values -------- */
+      /* -------- PRE-PASS -------- */
       const seriesData = [];
       for (const s of specs) {
         const xSheet = getSheetFromAddress(context, s.xAddr);
@@ -467,7 +501,7 @@ async function createChart() {
         const yR = ySheet.getRange(stripSheet(s.yAddr));
         xR.load(["values", "rowCount"]);
         yR.load(["values", "rowCount"]);
-        seriesData.push({ spec: s, xR, yR, xSheet, ySheet });
+        seriesData.push({ spec: s, xR, yR });
       }
       await context.sync();
 
@@ -475,7 +509,6 @@ async function createChart() {
       let xMin = Infinity, xMax = -Infinity;
       let yMin = Infinity, yMax = -Infinity;
 
-      // Build flat arrays and (optionally) filtered arrays
       seriesData.forEach(sd => {
         const xs = sd.xR.values.map(r => r[0]);
         const ys = sd.yR.values.map(r => r[0]);
@@ -510,7 +543,6 @@ async function createChart() {
         }
       });
 
-      // Account for ref lines in Y range
       refSpecs.forEach(r => {
         if (r.value < yMin) yMin = r.value;
         if (r.value > yMax) yMax = r.value;
@@ -520,29 +552,22 @@ async function createChart() {
         ? getAutoMarkerSize(totalPoints)
         : parseInt(markerSizeOverride, 10);
 
-      /* -------- Helper sheet for filtered data + ref lines -------- */
       const needsHelper = filterZeros || refSpecs.length > 0;
       let helper = null;
       let helperCol = 0;
 
-      if (needsHelper) {
-        helper = await ensureHelperSheet(context);
-      }
+      if (needsHelper) helper = await ensureHelperSheet(context);
 
-      // If filtering, write filtered X/Y pairs to helper and update each spec's effective ranges
       if (filterZeros && helper) {
         for (const sd of seriesData) {
           const n = sd.fx.length;
           if (n === 0) continue;
-
-          const xAddr = HELPER_SHEET + "!" + colLetter(helperCol) + "1:" + colLetter(helperCol) + n;
-          const yAddr = HELPER_SHEET + "!" + colLetter(helperCol + 1) + "1:" + colLetter(helperCol + 1) + n;
-
-          helper.getRange(colLetter(helperCol) + "1:" + colLetter(helperCol) + n)
-                .values = sd.fx.map(v => [v]);
-          helper.getRange(colLetter(helperCol + 1) + "1:" + colLetter(helperCol + 1) + n)
-                .values = sd.fy.map(v => [v]);
-
+          const xCol = colLetter(helperCol);
+          const yCol = colLetter(helperCol + 1);
+          const xAddr = HELPER_SHEET + "!" + xCol + "1:" + xCol + n;
+          const yAddr = HELPER_SHEET + "!" + yCol + "1:" + yCol + n;
+          helper.getRange(xCol + "1:" + xCol + n).values = sd.fx.map(v => [v]);
+          helper.getRange(yCol + "1:" + yCol + n).values = sd.fy.map(v => [v]);
           sd.effXAddr = xAddr;
           sd.effYAddr = yAddr;
           helperCol += 2;
@@ -555,12 +580,10 @@ async function createChart() {
         });
       }
 
-      // Reserve columns for ref lines on helper sheet (each ref line = 2 rows: x,y)
       if (refSpecs.length > 0 && helper) {
-        // sane x bounds for ref lines
         const xL = isFinite(xMin) ? xMin : 0;
         const xR = isFinite(xMax) ? xMax : 1;
-        refSpecs.forEach((r, i) => {
+        refSpecs.forEach(r => {
           const cX = colLetter(helperCol);
           const cY = colLetter(helperCol + 1);
           helper.getRange(cX + "1:" + cX + "2").values = [[xL], [xR]];
@@ -589,7 +612,6 @@ async function createChart() {
       chart.width  = 520;
       chart.height = 340;
 
-      // Title
       const hasTitle = !!(title && title.length);
       chart.title.text = title || "";
       chart.title.visible = hasTitle;
@@ -600,7 +622,6 @@ async function createChart() {
         chart.title.format.font.color = "#111827";
       }
 
-      // Clear default series
       const seriesColl = chart.series;
       seriesColl.load("count");
       await context.sync();
@@ -609,7 +630,7 @@ async function createChart() {
       }
       await context.sync();
 
-      // Add data series
+      /* -------- Data series -------- */
       for (const sd of seriesData) {
         const xSheetEff = getSheetFromAddress(context, sd.effXAddr);
         const ySheetEff = getSheetFromAddress(context, sd.effYAddr);
@@ -624,10 +645,8 @@ async function createChart() {
         series.markerBackgroundColor = sd.spec.color;
         series.markerForegroundColor = darkenHex(sd.spec.color, 0.25);
 
-        // No connector lines
-        try { series.format.line.lineStyle = Excel.ChartLineStyle.none; } catch (e) {}
-        try { series.format.line.visible = false; } catch (e) {}
-        try { series.format.line.weight = 0; } catch (e) {}
+        // v1.3.2: apply user's connector preference (initial)
+        applySeriesLineState(series, sd.spec.connectLines, sd.spec.color);
 
         // Trendline
         const tlType = mapTrendlineType(sd.spec.trendline);
@@ -645,10 +664,13 @@ async function createChart() {
             console.warn("Trendline failed for " + sd.spec.name + ":", e);
           }
         }
+
+        // v1.3.2: re-apply line preference AFTER trendline (Excel can flip it)
+        applySeriesLineState(series, sd.spec.connectLines, sd.spec.color);
       }
       await context.sync();
 
-      // Add reference lines (as line-only series)
+      /* -------- Reference lines -------- */
       for (const r of refSpecs) {
         const xRange = helper.getRange(stripSheet(r.xAddr));
         const yRange = helper.getRange(stripSheet(r.yAddr));
@@ -663,7 +685,7 @@ async function createChart() {
       }
       await context.sync();
 
-      // Axes
+      /* -------- Axes -------- */
       const xAxis = chart.axes.categoryAxis;
       const yAxis = chart.axes.valueAxis;
 
@@ -689,14 +711,15 @@ async function createChart() {
       yAxis.format.font.size = 10;
       yAxis.format.font.color = "#6B7280";
 
-      // Y padding
       if (isFinite(yMin) && isFinite(yMax) && yMax > yMin) {
         const pad = (yMax - yMin) * 0.05;
-        try { yAxis.minimum = yMin - pad; } catch (e) {}
-        try { yAxis.maximum = yMax + pad; } catch (e) {}
+        const nb = niceAxisBounds(yMin - pad, yMax + pad);
+        try { yAxis.minimum = nb.min; } catch (e) {}
+        try { yAxis.maximum = nb.max; } catch (e) {}
+        try { yAxis.majorUnit = nb.majorUnit; } catch (e) {}
+        console.log("AutoScatter: Y axis ", nb.min, "to", nb.max, "step", nb.majorUnit);
       }
 
-      // Gridlines
       try {
         yAxis.majorGridlines.visible = true;
         yAxis.majorGridlines.format.line.color = "#E5E7EB";
@@ -708,13 +731,11 @@ async function createChart() {
         yAxis.minorGridlines.format.line.weight = 0.5;
       } catch (e) {}
 
-      // Frame cleanup
       try { chart.chartArea.format.border.lineStyle = Excel.ChartLineStyle.none; } catch (e) {
         try { chart.chartArea.format.border.weight = 0; } catch (e2) {}
       }
       try { chart.plotArea.format.fill.setSolidColor("#FAFBFC"); } catch (e) {}
 
-      // Legend
       const totalLegendItems = specs.length + refSpecs.length;
       if (totalLegendItems > 1) {
         chart.legend.visible = true;
@@ -728,13 +749,16 @@ async function createChart() {
       await context.sync();
       lastChartSheetName = outputSheet.name;
 
-      // Stats block
       if (showStats) {
-        await writeStatsBlock(context, outputSheet, outputAddr, seriesData);
+        statsRow = await writeStatsBlock(context, outputSheet, outputAddr, seriesData);
       }
     });
 
-    showStatus("\u2713 Chart created on " + (lastChartSheetName || "sheet") + ".", "success");
+    let msg = "\u2713 Chart created on " + (lastChartSheetName || "sheet") + ".";
+    if (document.getElementById("chkShowStats").checked) {
+      msg += statsRow ? (" Stats at row " + statsRow + ".") : " (Stats failed \u2014 see console.)";
+    }
+    showStatus(msg, "success");
     document.getElementById("btnCopyImage").disabled = false;
   } catch (err) {
     console.error(err);
@@ -746,55 +770,54 @@ async function createChart() {
    Statistics block
    ============================================================ */
 async function writeStatsBlock(context, outputSheet, outputAddr, seriesData) {
-  const localAddr = stripSheet(outputAddr);
-  // Parse the column letter + row number from e.g. "A1" or "B12"
-  const m = localAddr.match(/^([A-Z]+)(\d+)/);
-  if (!m) return;
-  const colL = m[1];
-  const row  = parseInt(m[2], 10);
-  const startRow = row + 19;  // ~18 rows below chart top (chart is ~340px ≈ 17 rows)
-
-  const header = ["Series", "N", "Min", "Max", "Mean", "Median", "Std Dev"];
-  const headerRange = outputSheet.getRange(colL + startRow + ":" + colLetter(colIndex(colL) + header.length - 1) + startRow);
-  headerRange.values = [header];
-  headerRange.format.font.bold = true;
-  try { headerRange.format.fill.color = "#F3F4F6"; } catch (e) {}
-
-  const rows = seriesData.map(sd => {
-    const ys = sd.fy && sd.fy.length ? sd.fy : sd.ys;
-    const st = statsFor(ys);
-    return [
-      sd.spec.name,
-      st.n,
-      isNaN(st.min) ? "" : Number(fmtNum(st.min)),
-      isNaN(st.max) ? "" : Number(fmtNum(st.max)),
-      isNaN(st.mean) ? "" : Number(fmtNum(st.mean)),
-      isNaN(st.median) ? "" : Number(fmtNum(st.median)),
-      isNaN(st.stdev) ? "" : Number(fmtNum(st.stdev))
-    ];
-  });
-
-  if (rows.length) {
-    const endCol = colLetter(colIndex(colL) + header.length - 1);
-    const dataRange = outputSheet.getRange(colL + (startRow + 1) + ":" + endCol + (startRow + rows.length));
-    dataRange.values = rows;
-  }
-
   try {
-    outputSheet.getRange(colL + startRow + ":" + colLetter(colIndex(colL) + header.length - 1) + (startRow + rows.length))
-               .format.autofitColumns();
-  } catch (e) {}
+    const localAddr = stripSheet(outputAddr);
+    const m = localAddr.match(/^([A-Z]+)(\d+)/);
+    if (!m) {
+      console.warn("AutoScatter: couldn't parse output address for stats:", outputAddr);
+      return false;
+    }
+    const startColLetter = m[1];
+    const startColIdx = colIndex(startColLetter);
+    const row = parseInt(m[2], 10);
+    const startRow = row + 19;
+    const headerCols = 7;
+    const endColIdx = startColIdx + headerCols - 1;
+    const endColLetter = colLetter(endColIdx);
 
-  await context.sync();
-}
+    const headerAddr = startColLetter + startRow + ":" + endColLetter + startRow;
+    console.log("AutoScatter: writing stats header to", headerAddr);
+    const headerRange = outputSheet.getRange(headerAddr);
+    headerRange.values = [["Series", "N", "Min", "Max", "Mean", "Median", "Std Dev"]];
+    try { headerRange.format.font.bold = true; } catch (e) {}
+    try { headerRange.format.fill.color = "#F3F4F6"; } catch (e) {}
 
-/* "A" → 0, "B" → 1, ..., "AA" → 26 */
-function colIndex(letters) {
-  let n = 0;
-  for (let i = 0; i < letters.length; i++) {
-    n = n * 26 + (letters.charCodeAt(i) - 64);
+    const rows = seriesData.map(sd => {
+      const ys = (sd.fy && sd.fy.length) ? sd.fy : sd.ys;
+      const st = statsFor(ys);
+      return [
+        sd.spec.name,
+        st.n,
+        isFinite(st.min)    ? +fmtNum(st.min)    : "",
+        isFinite(st.max)    ? +fmtNum(st.max)    : "",
+        isFinite(st.mean)   ? +fmtNum(st.mean)   : "",
+        isFinite(st.median) ? +fmtNum(st.median) : "",
+        isFinite(st.stdev)  ? +fmtNum(st.stdev)  : ""
+      ];
+    });
+
+    if (rows.length) {
+      const dataAddr = startColLetter + (startRow + 1) + ":" + endColLetter + (startRow + rows.length);
+      outputSheet.getRange(dataAddr).values = rows;
+    }
+
+    await context.sync();
+    console.log("AutoScatter: stats written at row", startRow);
+    return startRow;
+  } catch (err) {
+    console.error("AutoScatter stats error:", err);
+    return false;
   }
-  return n - 1;
 }
 
 /* ============================================================
@@ -821,13 +844,11 @@ async function copyChartAsImage() {
       return;
     }
 
-    // base64 → Blob
     const bin = atob(base64);
     const bytes = new Uint8Array(bin.length);
     for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
     const blob = new Blob([bytes], { type: "image/png" });
 
-    // Try clipboard first
     if (navigator.clipboard && window.ClipboardItem) {
       try {
         await navigator.clipboard.write([ new ClipboardItem({ "image/png": blob }) ]);
@@ -838,7 +859,6 @@ async function copyChartAsImage() {
       }
     }
 
-    // Fallback: download
     const url = URL.createObjectURL(blob);
     const a = document.createElement("a");
     a.href = url;
@@ -865,7 +885,7 @@ function showStatus(msg, kind) {
   el.className = "qs-status show " + kind;
   el.textContent = msg;
   if (kind === "success") {
-    setTimeout(() => el.classList.remove("show"), 4000);
+    setTimeout(() => el.classList.remove("show"), 6000);
   }
 }
 
