@@ -1,5 +1,10 @@
 /* ============================================================
-   AutoScatter — taskpane logic
+   AutoScatter v1.3
+   Features (cumulative):
+   v1.1: sheet-aware output, no forced date format, no connector lines.
+   v1.2: smart Y padding, darker borders, gridlines, no chart frame.
+   v1.3: marker size override, zero filter, statistics summary,
+         reference lines, per-series trendlines, copy chart as image.
    ============================================================ */
 
 const PALETTE = [
@@ -8,8 +13,18 @@ const PALETTE = [
   "#EA580C", "#4F46E5", "#0D9488", "#BE185D"
 ];
 
+// Slightly muted palette for reference / spec lines
+const REF_LINE_PALETTE = [
+  "#374151", "#DC2626", "#059669", "#D97706",
+  "#7C3AED", "#2563EB", "#DB2777", "#0891B2",
+  "#65A30D", "#EA580C", "#4F46E5", "#0D9488"
+];
+
+const HELPER_SHEET = "_AS_data";
+
 const labelBindings = {};
 let lastChartName = null;
+let lastChartSheetName = null;
 
 Office.onReady((info) => {
   if (info.host === Office.HostType.Excel) {
@@ -20,13 +35,27 @@ Office.onReady((info) => {
 function initUI() {
   addSeriesRow();
   document.getElementById("btnAddSeries").addEventListener("click", addSeriesRow);
+  document.getElementById("btnAddRefLine").addEventListener("click", addRefLineRow);
   document.getElementById("btnCreate").addEventListener("click", createChart);
+  document.getElementById("btnCopyImage").addEventListener("click", copyChartAsImage);
   document.getElementById("btnPickOutput").addEventListener("click", () => pickCellInto("txtOutput"));
   document.querySelectorAll(".qs-bind-btn[data-target]").forEach(btn => {
     btn.addEventListener("click", () => toggleLabelBinding(btn));
   });
+
+  // Close any open ref-line color popups when clicking elsewhere
+  document.addEventListener("click", (e) => {
+    document.querySelectorAll(".qs-refline-color-popup").forEach(p => {
+      if (p.style.display !== "none" && !p.parentElement.contains(e.target)) {
+        p.style.display = "none";
+      }
+    });
+  });
 }
 
+/* ============================================================
+   Series rows
+   ============================================================ */
 function addSeriesRow() {
   const list = document.getElementById("seriesList");
   const tmpl = document.getElementById("seriesTemplate");
@@ -74,6 +103,54 @@ function addSeriesRow() {
   list.appendChild(node);
 }
 
+/* ============================================================
+   Reference line rows
+   ============================================================ */
+function addRefLineRow() {
+  const list = document.getElementById("refLinesList");
+  const tmpl = document.getElementById("refLineTemplate");
+  const node = tmpl.content.firstElementChild.cloneNode(true);
+
+  const idx = list.children.length;
+  const defaultColor = REF_LINE_PALETTE[idx % REF_LINE_PALETTE.length];
+
+  const colorBtn = node.querySelector(".qs-refline-color-btn");
+  const popup    = node.querySelector(".qs-refline-color-popup");
+
+  colorBtn.style.background = defaultColor;
+  colorBtn.dataset.color = defaultColor;
+
+  REF_LINE_PALETTE.forEach(hex => {
+    const sw = document.createElement("div");
+    sw.className = "qs-color-swatch";
+    sw.style.background = hex;
+    sw.dataset.color = hex;
+    sw.addEventListener("click", (e) => {
+      e.stopPropagation();
+      colorBtn.style.background = hex;
+      colorBtn.dataset.color = hex;
+      popup.style.display = "none";
+    });
+    popup.appendChild(sw);
+  });
+
+  colorBtn.addEventListener("click", (e) => {
+    e.stopPropagation();
+    // Close other popups
+    document.querySelectorAll(".qs-refline-color-popup").forEach(p => {
+      if (p !== popup) p.style.display = "none";
+    });
+    popup.style.display = (popup.style.display === "none" ? "grid" : "none");
+  });
+
+  node.querySelector(".qs-refline-trash").addEventListener("click", () => node.remove());
+
+  list.appendChild(node);
+}
+
+/* ============================================================
+   Cell picking
+   ============================================================ */
 async function pickCellInto(inputId) {
   try {
     await Excel.run(async (context) => {
@@ -95,6 +172,7 @@ async function pickAndExtendColumn(inputEl) {
       await context.sync();
 
       const sheet = sel.worksheet;
+      sheet.load("name");
       const usedRange = sheet.getUsedRange(true);
       usedRange.load(["rowIndex", "rowCount"]);
       await context.sync();
@@ -122,6 +200,9 @@ async function pickAndExtendColumn(inputEl) {
   }
 }
 
+/* ============================================================
+   Label binding
+   ============================================================ */
 async function toggleLabelBinding(btn) {
   const targetId = btn.dataset.target;
   const input = document.getElementById(targetId);
@@ -172,16 +253,18 @@ async function toggleLabelBindingNode(btn, input) {
   }
 }
 
-async function resolveLabel(context, fieldId) {
-  const input = document.getElementById(fieldId);
-  if (labelBindings[fieldId]) {
-    const sheet = context.workbook.worksheets.getActiveWorksheet();
-    const r = sheet.getRange(stripSheet(labelBindings[fieldId]));
-    r.load("values");
-    await context.sync();
-    return String(r.values[0][0] !== undefined && r.values[0][0] !== null ? r.values[0][0] : "");
+/* ============================================================
+   Helpers — address parsing, color math, sheet management
+   ============================================================ */
+function parseSheetName(address) {
+  if (!address) return null;
+  const i = address.indexOf("!");
+  if (i < 0) return null;
+  let s = address.substring(0, i);
+  if (s.startsWith("'") && s.endsWith("'")) {
+    s = s.substring(1, s.length - 1).replace(/''/g, "'");
   }
-  return input.value.trim();
+  return s;
 }
 
 function stripSheet(address) {
@@ -189,137 +272,111 @@ function stripSheet(address) {
   return i >= 0 ? address.substring(i + 1) : address;
 }
 
-async function createChart() {
-  const status = document.getElementById("status");
-  status.classList.remove("show");
+function getSheetFromAddress(context, address) {
+  const name = parseSheetName(address);
+  if (name) return context.workbook.worksheets.getItem(name);
+  return context.workbook.worksheets.getActiveWorksheet();
+}
 
-  const outputAddr = document.getElementById("txtOutput").value.trim();
-  if (!outputAddr) { showStatus("Please pick an output cell.", "error"); return; }
+function darkenHex(hex, amount) {
+  amount = amount === undefined ? 0.2 : amount;
+  const h = hex.replace("#", "");
+  const r = parseInt(h.substring(0, 2), 16);
+  const g = parseInt(h.substring(2, 4), 16);
+  const b = parseInt(h.substring(4, 6), 16);
+  const f = 1 - amount;
+  const toHex = (n) => Math.max(0, Math.min(255, Math.round(n))).toString(16).padStart(2, "0").toUpperCase();
+  return "#" + toHex(r * f) + toHex(g * f) + toHex(b * f);
+}
 
-  const seriesNodes = [...document.querySelectorAll("#seriesList .qs-series")];
-  if (seriesNodes.length === 0) { showStatus("Add at least one series.", "error"); return; }
+function getAutoMarkerSize(pointCount) {
+  if (pointCount <= 500)  return 5;
+  if (pointCount <= 2000) return 4;
+  return 3;
+}
 
-  const specs = seriesNodes.map((node, i) => ({
-    name: node.querySelector(".qs-series-name").value.trim() || ("Series " + (i + 1)),
-    nameBindAddr: node.querySelector(".qs-series-name").dataset.bindAddress || null,
-    xAddr: node.querySelector(".qs-x-range").dataset.address || node.querySelector(".qs-x-range").value,
-    yAddr: node.querySelector(".qs-y-range").dataset.address || node.querySelector(".qs-y-range").value,
-    color: (node.querySelector(".qs-color-swatch.selected") || {}).dataset
-            ? node.querySelector(".qs-color-swatch.selected").dataset.color
-            : PALETTE[i % PALETTE.length],
-    marker: node.querySelector(".qs-marker").value
-  }));
-
-  for (const s of specs) {
-    if (!s.xAddr || !s.yAddr) {
-      showStatus('Series "' + s.name + '" is missing X or Y range.', "error");
-      return;
-    }
+async function resolveLabel(context, fieldId) {
+  const input = document.getElementById(fieldId);
+  if (labelBindings[fieldId]) {
+    const addr = labelBindings[fieldId];
+    const sheet = getSheetFromAddress(context, addr);
+    const r = sheet.getRange(stripSheet(addr));
+    r.load("values");
+    await context.sync();
+    return String(r.values[0][0] !== undefined && r.values[0][0] !== null ? r.values[0][0] : "");
   }
+  return input.value.trim();
+}
 
-  try {
-    await Excel.run(async (context) => {
-      const sheet = context.workbook.worksheets.getActiveWorksheet();
+/* Ensure the hidden helper sheet exists and is empty */
+async function ensureHelperSheet(context) {
+  const sheets = context.workbook.worksheets;
+  sheets.load("items/name");
+  await context.sync();
 
-      for (const s of specs) {
-        if (s.nameBindAddr) {
-          const r = sheet.getRange(stripSheet(s.nameBindAddr));
-          r.load("values");
-          await context.sync();
-          s.name = String(r.values[0][0] !== undefined && r.values[0][0] !== null ? r.values[0][0] : s.name);
-        }
-      }
+  let helper = sheets.items.find(s => s.name === HELPER_SHEET);
+  if (!helper) {
+    helper = sheets.add(HELPER_SHEET);
+  } else {
+    // Clear old data
+    const used = helper.getUsedRangeOrNullObject();
+    used.load("isNullObject");
+    await context.sync();
+    if (!used.isNullObject) used.clear();
+  }
+  try { helper.visibility = Excel.SheetVisibility.hidden; } catch (e) {}
+  await context.sync();
+  return helper;
+}
 
-      const title  = await resolveLabel(context, "txtTitle");
-      const xLabel = await resolveLabel(context, "txtXLabel");
-      const yLabel = await resolveLabel(context, "txtYLabel");
+/* Column index → letter (0 → A, 25 → Z, 26 → AA, ...) */
+function colLetter(n) {
+  let s = "";
+  n = n + 1;
+  while (n > 0) {
+    const m = (n - 1) % 26;
+    s = String.fromCharCode(65 + m) + s;
+    n = Math.floor((n - 1) / 26);
+  }
+  return s;
+}
 
-      const firstY = sheet.getRange(stripSheet(specs[0].yAddr));
-      const chart = sheet.charts.add(
-        Excel.ChartType.xyscatter,
-        firstY,
-        Excel.ChartSeriesBy.columns
-      );
-      chart.name = "AS_" + Date.now();
-      lastChartName = chart.name;
+/* ============================================================
+   Statistics helpers
+   ============================================================ */
+function statsFor(arr) {
+  const nums = arr.filter(v => typeof v === "number" && !isNaN(v));
+  const n = nums.length;
+  if (n === 0) return { n: 0, min: NaN, max: NaN, mean: NaN, median: NaN, stdev: NaN };
+  const sorted = nums.slice().sort((a, b) => a - b);
+  const min = sorted[0];
+  const max = sorted[n - 1];
+  const mean = nums.reduce((s, v) => s + v, 0) / n;
+  const median = n % 2 ? sorted[(n - 1) / 2] : 0.5 * (sorted[n / 2 - 1] + sorted[n / 2]);
+  const variance = n > 1
+    ? nums.reduce((s, v) => s + (v - mean) * (v - mean), 0) / (n - 1)
+    : 0;
+  const stdev = Math.sqrt(variance);
+  return { n, min, max, mean, median, stdev };
+}
 
-      const outCell = sheet.getRange(stripSheet(outputAddr));
-      chart.setPosition(outCell, outCell);
-      chart.width  = 520;
-      chart.height = 340;
+function fmtNum(v) {
+  if (typeof v !== "number" || isNaN(v)) return "";
+  if (Math.abs(v) >= 1000) return v.toFixed(1);
+  return v.toFixed(2);
+}
 
-      chart.title.text = title || "";
-      chart.title.format.font.name = "Segoe UI";
-      chart.title.format.font.size = 16;
-      chart.title.format.font.bold = true;
-      chart.title.format.font.color = "#111827";
-
-      const seriesColl = chart.series;
-      seriesColl.load("count");
-      await context.sync();
-      for (let i = seriesColl.count - 1; i >= 0; i--) {
-        seriesColl.getItemAt(i).delete();
-      }
-      await context.sync();
-
-      for (const s of specs) {
-        const xRange = sheet.getRange(stripSheet(s.xAddr));
-        const yRange = sheet.getRange(stripSheet(s.yAddr));
-        const series = seriesColl.add(s.name);
-        series.setValues(yRange);
-        series.setXAxisValues(xRange);
-        series.markerStyle = mapMarkerStyle(s.marker);
-        series.markerSize = 5;
-        series.markerForegroundColor = s.color;
-        series.markerBackgroundColor = s.color;
-        try { series.format.line.weight = 0; } catch (e) {}
-      }
-      await context.sync();
-
-      const xAxis = chart.axes.categoryAxis;
-      const yAxis = chart.axes.valueAxis;
-
-      xAxis.title.text = xLabel;
-      xAxis.title.format.font.name = "Segoe UI";
-      xAxis.title.format.font.size = 11;
-      xAxis.title.format.font.bold = true;
-      xAxis.title.format.font.color = "#374151";
-      xAxis.format.font.size = 10;
-      xAxis.format.font.color = "#6B7280";
-
-      yAxis.title.text = yLabel;
-      yAxis.title.format.font.name = "Segoe UI";
-      yAxis.title.format.font.size = 11;
-      yAxis.title.format.font.bold = true;
-      yAxis.title.format.font.color = "#374151";
-      yAxis.format.font.size = 10;
-      yAxis.format.font.color = "#6B7280";
-
-      try { xAxis.numberFormat = "mmm d"; } catch (e) {}
-
-      try {
-        chart.chartArea.format.border.color = "#E5E7EB";
-        chart.chartArea.format.border.weight = 1;
-        chart.plotArea.format.fill.setSolidColor("#FAFBFC");
-      } catch (e) {}
-
-      if (specs.length > 1) {
-        chart.legend.visible = true;
-        chart.legend.position = Excel.ChartLegendPosition.bottom;
-        chart.legend.format.font.size = 10;
-        chart.legend.format.font.color = "#374151";
-      } else {
-        chart.legend.visible = false;
-      }
-
-      await context.sync();
-    });
-
-    showStatus("\u2713 Chart created.", "success");
-    document.getElementById("btnCopyImage").disabled = false;
-  } catch (err) {
-    console.error(err);
-    showStatus("Failed to create chart: " + err.message, "error");
+/* ============================================================
+   Trendline type mapping
+   ============================================================ */
+function mapTrendlineType(t) {
+  switch (t) {
+    case "linear":      return Excel.ChartTrendlineType.linear;
+    case "poly2":       return Excel.ChartTrendlineType.polynomial;
+    case "log":         return Excel.ChartTrendlineType.logarithmic;
+    case "exp":         return Excel.ChartTrendlineType.exponential;
+    case "power":       return Excel.ChartTrendlineType.power;
+    default:            return null;
   }
 }
 
@@ -333,6 +390,475 @@ function mapMarkerStyle(name) {
   }
 }
 
+/* ============================================================
+   THE BIG ONE — create the chart
+   ============================================================ */
+async function createChart() {
+  const status = document.getElementById("status");
+  status.classList.remove("show");
+
+  const outputAddr = document.getElementById("txtOutput").value.trim();
+  if (!outputAddr) { showStatus("Please pick an output cell.", "error"); return; }
+
+  const seriesNodes = [...document.querySelectorAll("#seriesList .qs-series")];
+  if (seriesNodes.length === 0) { showStatus("Add at least one series.", "error"); return; }
+
+  // Gather series specs
+  const specs = seriesNodes.map((node, i) => ({
+    name: node.querySelector(".qs-series-name").value.trim() || ("Series " + (i + 1)),
+    nameBindAddr: node.querySelector(".qs-series-name").dataset.bindAddress || null,
+    xAddr: node.querySelector(".qs-x-range").dataset.address || node.querySelector(".qs-x-range").value,
+    yAddr: node.querySelector(".qs-y-range").dataset.address || node.querySelector(".qs-y-range").value,
+    color: (node.querySelector(".qs-color-swatch.selected") || {}).dataset
+            ? node.querySelector(".qs-color-swatch.selected").dataset.color
+            : PALETTE[i % PALETTE.length],
+    marker: node.querySelector(".qs-marker").value,
+    trendline: node.querySelector(".qs-trendline").value
+  }));
+
+  for (const s of specs) {
+    if (!s.xAddr || !s.yAddr) {
+      showStatus('Series "' + s.name + '" is missing X or Y range.', "error");
+      return;
+    }
+  }
+
+  // Gather reference line specs
+  const refSpecs = [...document.querySelectorAll("#refLinesList .qs-refline")]
+    .map(n => ({
+      label: n.querySelector(".qs-refline-label").value.trim(),
+      value: parseFloat(n.querySelector(".qs-refline-value").value),
+      color: n.querySelector(".qs-refline-color-btn").dataset.color
+    }))
+    .filter(r => r.label && !isNaN(r.value));
+
+  // Read settings
+  const markerSizeOverride = document.getElementById("selMarkerSize").value;
+  const filterZeros = document.getElementById("chkFilterZeros").checked;
+  const filterThreshold = parseFloat(document.getElementById("txtFilterThreshold").value);
+  const showStats = document.getElementById("chkShowStats").checked;
+
+  try {
+    await Excel.run(async (context) => {
+      const outputSheet = getSheetFromAddress(context, outputAddr);
+      outputSheet.load("name");
+
+      // Resolve bound series names
+      for (const s of specs) {
+        if (s.nameBindAddr) {
+          const nameSheet = getSheetFromAddress(context, s.nameBindAddr);
+          const r = nameSheet.getRange(stripSheet(s.nameBindAddr));
+          r.load("values");
+          await context.sync();
+          s.name = String(r.values[0][0] !== undefined && r.values[0][0] !== null ? r.values[0][0] : s.name);
+        }
+      }
+
+      const title  = await resolveLabel(context, "txtTitle");
+      const xLabel = await resolveLabel(context, "txtXLabel");
+      const yLabel = await resolveLabel(context, "txtYLabel");
+
+      /* -------- PRE-PASS: load all X + Y values -------- */
+      const seriesData = [];
+      for (const s of specs) {
+        const xSheet = getSheetFromAddress(context, s.xAddr);
+        const ySheet = getSheetFromAddress(context, s.yAddr);
+        const xR = xSheet.getRange(stripSheet(s.xAddr));
+        const yR = ySheet.getRange(stripSheet(s.yAddr));
+        xR.load(["values", "rowCount"]);
+        yR.load(["values", "rowCount"]);
+        seriesData.push({ spec: s, xR, yR, xSheet, ySheet });
+      }
+      await context.sync();
+
+      let totalPoints = 0;
+      let xMin = Infinity, xMax = -Infinity;
+      let yMin = Infinity, yMax = -Infinity;
+
+      // Build flat arrays and (optionally) filtered arrays
+      seriesData.forEach(sd => {
+        const xs = sd.xR.values.map(r => r[0]);
+        const ys = sd.yR.values.map(r => r[0]);
+        sd.xs = xs;
+        sd.ys = ys;
+
+        let fx = xs, fy = ys;
+        if (filterZeros) {
+          fx = []; fy = [];
+          for (let i = 0; i < xs.length; i++) {
+            const yv = ys[i];
+            if (typeof yv === "number" && !isNaN(yv) && yv > filterThreshold) {
+              fx.push(xs[i]);
+              fy.push(yv);
+            }
+          }
+        }
+        sd.fx = fx;
+        sd.fy = fy;
+        totalPoints += fy.length;
+
+        for (let i = 0; i < fx.length; i++) {
+          const xv = fx[i], yv = fy[i];
+          if (typeof xv === "number" && !isNaN(xv)) {
+            if (xv < xMin) xMin = xv;
+            if (xv > xMax) xMax = xv;
+          }
+          if (typeof yv === "number" && !isNaN(yv)) {
+            if (yv < yMin) yMin = yv;
+            if (yv > yMax) yMax = yv;
+          }
+        }
+      });
+
+      // Account for ref lines in Y range
+      refSpecs.forEach(r => {
+        if (r.value < yMin) yMin = r.value;
+        if (r.value > yMax) yMax = r.value;
+      });
+
+      const markerSize = (markerSizeOverride === "auto")
+        ? getAutoMarkerSize(totalPoints)
+        : parseInt(markerSizeOverride, 10);
+
+      /* -------- Helper sheet for filtered data + ref lines -------- */
+      const needsHelper = filterZeros || refSpecs.length > 0;
+      let helper = null;
+      let helperCol = 0;
+
+      if (needsHelper) {
+        helper = await ensureHelperSheet(context);
+      }
+
+      // If filtering, write filtered X/Y pairs to helper and update each spec's effective ranges
+      if (filterZeros && helper) {
+        for (const sd of seriesData) {
+          const n = sd.fx.length;
+          if (n === 0) continue;
+
+          const xAddr = HELPER_SHEET + "!" + colLetter(helperCol) + "1:" + colLetter(helperCol) + n;
+          const yAddr = HELPER_SHEET + "!" + colLetter(helperCol + 1) + "1:" + colLetter(helperCol + 1) + n;
+
+          helper.getRange(colLetter(helperCol) + "1:" + colLetter(helperCol) + n)
+                .values = sd.fx.map(v => [v]);
+          helper.getRange(colLetter(helperCol + 1) + "1:" + colLetter(helperCol + 1) + n)
+                .values = sd.fy.map(v => [v]);
+
+          sd.effXAddr = xAddr;
+          sd.effYAddr = yAddr;
+          helperCol += 2;
+        }
+        await context.sync();
+      } else {
+        seriesData.forEach(sd => {
+          sd.effXAddr = sd.spec.xAddr;
+          sd.effYAddr = sd.spec.yAddr;
+        });
+      }
+
+      // Reserve columns for ref lines on helper sheet (each ref line = 2 rows: x,y)
+      if (refSpecs.length > 0 && helper) {
+        // sane x bounds for ref lines
+        const xL = isFinite(xMin) ? xMin : 0;
+        const xR = isFinite(xMax) ? xMax : 1;
+        refSpecs.forEach((r, i) => {
+          const cX = colLetter(helperCol);
+          const cY = colLetter(helperCol + 1);
+          helper.getRange(cX + "1:" + cX + "2").values = [[xL], [xR]];
+          helper.getRange(cY + "1:" + cY + "2").values = [[r.value], [r.value]];
+          r.xAddr = HELPER_SHEET + "!" + cX + "1:" + cX + "2";
+          r.yAddr = HELPER_SHEET + "!" + cY + "1:" + cY + "2";
+          helperCol += 2;
+        });
+        await context.sync();
+      }
+
+      /* -------- Create the chart -------- */
+      const firstYSheet = getSheetFromAddress(context, seriesData[0].effYAddr);
+      const firstY = firstYSheet.getRange(stripSheet(seriesData[0].effYAddr));
+
+      const chart = outputSheet.charts.add(
+        Excel.ChartType.xyscatter,
+        firstY,
+        Excel.ChartSeriesBy.columns
+      );
+      chart.name = "AS_" + Date.now();
+      lastChartName = chart.name;
+
+      const outCell = outputSheet.getRange(stripSheet(outputAddr));
+      chart.setPosition(outCell, outCell);
+      chart.width  = 520;
+      chart.height = 340;
+
+      // Title
+      const hasTitle = !!(title && title.length);
+      chart.title.text = title || "";
+      chart.title.visible = hasTitle;
+      if (hasTitle) {
+        chart.title.format.font.name = "Segoe UI";
+        chart.title.format.font.size = 16;
+        chart.title.format.font.bold = true;
+        chart.title.format.font.color = "#111827";
+      }
+
+      // Clear default series
+      const seriesColl = chart.series;
+      seriesColl.load("count");
+      await context.sync();
+      for (let i = seriesColl.count - 1; i >= 0; i--) {
+        seriesColl.getItemAt(i).delete();
+      }
+      await context.sync();
+
+      // Add data series
+      for (const sd of seriesData) {
+        const xSheetEff = getSheetFromAddress(context, sd.effXAddr);
+        const ySheetEff = getSheetFromAddress(context, sd.effYAddr);
+        const xRange = xSheetEff.getRange(stripSheet(sd.effXAddr));
+        const yRange = ySheetEff.getRange(stripSheet(sd.effYAddr));
+
+        const series = seriesColl.add(sd.spec.name);
+        series.setValues(yRange);
+        series.setXAxisValues(xRange);
+        series.markerStyle = mapMarkerStyle(sd.spec.marker);
+        series.markerSize = markerSize;
+        series.markerBackgroundColor = sd.spec.color;
+        series.markerForegroundColor = darkenHex(sd.spec.color, 0.25);
+
+        // No connector lines
+        try { series.format.line.lineStyle = Excel.ChartLineStyle.none; } catch (e) {}
+        try { series.format.line.visible = false; } catch (e) {}
+        try { series.format.line.weight = 0; } catch (e) {}
+
+        // Trendline
+        const tlType = mapTrendlineType(sd.spec.trendline);
+        if (tlType !== null) {
+          try {
+            const tl = series.trendlines.add(tlType);
+            if (sd.spec.trendline === "poly2") {
+              try { tl.polynomialOrder = 2; } catch (e) {}
+            }
+            try { tl.displayEquation  = true; } catch (e) {}
+            try { tl.displayRSquared = true; } catch (e) {}
+            try { tl.format.line.color  = darkenHex(sd.spec.color, 0.4); } catch (e) {}
+            try { tl.format.line.weight = 1.5; } catch (e) {}
+          } catch (e) {
+            console.warn("Trendline failed for " + sd.spec.name + ":", e);
+          }
+        }
+      }
+      await context.sync();
+
+      // Add reference lines (as line-only series)
+      for (const r of refSpecs) {
+        const xRange = helper.getRange(stripSheet(r.xAddr));
+        const yRange = helper.getRange(stripSheet(r.yAddr));
+        const refS = seriesColl.add(r.label);
+        refS.setValues(yRange);
+        refS.setXAxisValues(xRange);
+        try { refS.markerStyle = Excel.ChartMarkerStyle.none; } catch (e) {}
+        try { refS.format.line.visible = true; } catch (e) {}
+        try { refS.format.line.color   = r.color; } catch (e) {}
+        try { refS.format.line.weight  = 1.5; } catch (e) {}
+        try { refS.format.line.lineStyle = Excel.ChartLineStyle.dashDot; } catch (e) {}
+      }
+      await context.sync();
+
+      // Axes
+      const xAxis = chart.axes.categoryAxis;
+      const yAxis = chart.axes.valueAxis;
+
+      xAxis.title.text = xLabel;
+      xAxis.title.visible = !!(xLabel && xLabel.length);
+      if (xAxis.title.visible) {
+        xAxis.title.format.font.name = "Segoe UI";
+        xAxis.title.format.font.size = 11;
+        xAxis.title.format.font.bold = true;
+        xAxis.title.format.font.color = "#374151";
+      }
+      xAxis.format.font.size = 10;
+      xAxis.format.font.color = "#6B7280";
+
+      yAxis.title.text = yLabel;
+      yAxis.title.visible = !!(yLabel && yLabel.length);
+      if (yAxis.title.visible) {
+        yAxis.title.format.font.name = "Segoe UI";
+        yAxis.title.format.font.size = 11;
+        yAxis.title.format.font.bold = true;
+        yAxis.title.format.font.color = "#374151";
+      }
+      yAxis.format.font.size = 10;
+      yAxis.format.font.color = "#6B7280";
+
+      // Y padding
+      if (isFinite(yMin) && isFinite(yMax) && yMax > yMin) {
+        const pad = (yMax - yMin) * 0.05;
+        try { yAxis.minimum = yMin - pad; } catch (e) {}
+        try { yAxis.maximum = yMax + pad; } catch (e) {}
+      }
+
+      // Gridlines
+      try {
+        yAxis.majorGridlines.visible = true;
+        yAxis.majorGridlines.format.line.color = "#E5E7EB";
+        yAxis.majorGridlines.format.line.weight = 0.75;
+      } catch (e) {}
+      try {
+        yAxis.minorGridlines.visible = true;
+        yAxis.minorGridlines.format.line.color = "#F3F4F6";
+        yAxis.minorGridlines.format.line.weight = 0.5;
+      } catch (e) {}
+
+      // Frame cleanup
+      try { chart.chartArea.format.border.lineStyle = Excel.ChartLineStyle.none; } catch (e) {
+        try { chart.chartArea.format.border.weight = 0; } catch (e2) {}
+      }
+      try { chart.plotArea.format.fill.setSolidColor("#FAFBFC"); } catch (e) {}
+
+      // Legend
+      const totalLegendItems = specs.length + refSpecs.length;
+      if (totalLegendItems > 1) {
+        chart.legend.visible = true;
+        chart.legend.position = Excel.ChartLegendPosition.bottom;
+        chart.legend.format.font.size = 10;
+        chart.legend.format.font.color = "#374151";
+      } else {
+        chart.legend.visible = false;
+      }
+
+      await context.sync();
+      lastChartSheetName = outputSheet.name;
+
+      // Stats block
+      if (showStats) {
+        await writeStatsBlock(context, outputSheet, outputAddr, seriesData);
+      }
+    });
+
+    showStatus("\u2713 Chart created on " + (lastChartSheetName || "sheet") + ".", "success");
+    document.getElementById("btnCopyImage").disabled = false;
+  } catch (err) {
+    console.error(err);
+    showStatus("Failed to create chart: " + err.message, "error");
+  }
+}
+
+/* ============================================================
+   Statistics block
+   ============================================================ */
+async function writeStatsBlock(context, outputSheet, outputAddr, seriesData) {
+  const localAddr = stripSheet(outputAddr);
+  // Parse the column letter + row number from e.g. "A1" or "B12"
+  const m = localAddr.match(/^([A-Z]+)(\d+)/);
+  if (!m) return;
+  const colL = m[1];
+  const row  = parseInt(m[2], 10);
+  const startRow = row + 19;  // ~18 rows below chart top (chart is ~340px ≈ 17 rows)
+
+  const header = ["Series", "N", "Min", "Max", "Mean", "Median", "Std Dev"];
+  const headerRange = outputSheet.getRange(colL + startRow + ":" + colLetter(colIndex(colL) + header.length - 1) + startRow);
+  headerRange.values = [header];
+  headerRange.format.font.bold = true;
+  try { headerRange.format.fill.color = "#F3F4F6"; } catch (e) {}
+
+  const rows = seriesData.map(sd => {
+    const ys = sd.fy && sd.fy.length ? sd.fy : sd.ys;
+    const st = statsFor(ys);
+    return [
+      sd.spec.name,
+      st.n,
+      isNaN(st.min) ? "" : Number(fmtNum(st.min)),
+      isNaN(st.max) ? "" : Number(fmtNum(st.max)),
+      isNaN(st.mean) ? "" : Number(fmtNum(st.mean)),
+      isNaN(st.median) ? "" : Number(fmtNum(st.median)),
+      isNaN(st.stdev) ? "" : Number(fmtNum(st.stdev))
+    ];
+  });
+
+  if (rows.length) {
+    const endCol = colLetter(colIndex(colL) + header.length - 1);
+    const dataRange = outputSheet.getRange(colL + (startRow + 1) + ":" + endCol + (startRow + rows.length));
+    dataRange.values = rows;
+  }
+
+  try {
+    outputSheet.getRange(colL + startRow + ":" + colLetter(colIndex(colL) + header.length - 1) + (startRow + rows.length))
+               .format.autofitColumns();
+  } catch (e) {}
+
+  await context.sync();
+}
+
+/* "A" → 0, "B" → 1, ..., "AA" → 26 */
+function colIndex(letters) {
+  let n = 0;
+  for (let i = 0; i < letters.length; i++) {
+    n = n * 26 + (letters.charCodeAt(i) - 64);
+  }
+  return n - 1;
+}
+
+/* ============================================================
+   Copy chart as image
+   ============================================================ */
+async function copyChartAsImage() {
+  if (!lastChartName || !lastChartSheetName) {
+    showToast("Create a chart first.", "error");
+    return;
+  }
+
+  try {
+    let base64 = null;
+    await Excel.run(async (context) => {
+      const sheet = context.workbook.worksheets.getItem(lastChartSheetName);
+      const chart = sheet.charts.getItem(lastChartName);
+      const img = chart.getImage(1040, 680, Excel.ImageFittingMode.fit);
+      await context.sync();
+      base64 = img.value;
+    });
+
+    if (!base64) {
+      showToast("Couldn't get chart image.", "error");
+      return;
+    }
+
+    // base64 → Blob
+    const bin = atob(base64);
+    const bytes = new Uint8Array(bin.length);
+    for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+    const blob = new Blob([bytes], { type: "image/png" });
+
+    // Try clipboard first
+    if (navigator.clipboard && window.ClipboardItem) {
+      try {
+        await navigator.clipboard.write([ new ClipboardItem({ "image/png": blob }) ]);
+        showToast("\u2713 Copied to clipboard");
+        return;
+      } catch (clipErr) {
+        console.warn("Clipboard failed, falling back to download:", clipErr);
+      }
+    }
+
+    // Fallback: download
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement("a");
+    a.href = url;
+    const ts = new Date().toISOString().replace(/[:.]/g, "-").slice(0, 16);
+    a.download = "AutoScatter_" + ts + ".png";
+    document.body.appendChild(a);
+    a.click();
+    document.body.removeChild(a);
+    URL.revokeObjectURL(url);
+    showToast("\u2713 Downloaded PNG");
+
+  } catch (err) {
+    console.error(err);
+    showToast("Copy failed: " + err.message, "error");
+  }
+}
+
+/* ============================================================
+   Status + toast
+   ============================================================ */
 function showStatus(msg, kind) {
   kind = kind || "info";
   const el = document.getElementById("status");
@@ -341,4 +867,13 @@ function showStatus(msg, kind) {
   if (kind === "success") {
     setTimeout(() => el.classList.remove("show"), 4000);
   }
+}
+
+function showToast(msg, kind) {
+  const t = document.createElement("div");
+  t.className = "qs-toast" + (kind === "error" ? " error" : "");
+  t.textContent = msg;
+  document.body.appendChild(t);
+  setTimeout(() => t.classList.add("hide"), 2000);
+  setTimeout(() => { if (t.parentNode) t.parentNode.removeChild(t); }, 2400);
 }
