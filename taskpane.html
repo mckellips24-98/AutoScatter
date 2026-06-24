@@ -14,7 +14,7 @@
       <p class="qs-sub">Build clean scatter plots &mdash; fast.</p>
     </header>
 
-    <!-- ============ CHART SETUP ============ -->
+    <!-- ============ 1. CHART SETUP ============ -->
     <section class="qs-card">
       <h2>1. Chart Setup</h2>
 
@@ -41,11 +41,39 @@
         <input type="text" id="txtOutput" placeholder="Click 'Pick cell' &rarr;" readonly/>
         <button class="qs-pick-btn" id="btnPickOutput">Pick cell</button>
       </div>
+
+      <label class="qs-label">Marker Size</label>
+      <select id="selMarkerSize">
+        <option value="auto" selected>Auto (based on point count)</option>
+        <option value="3">Small (3px)</option>
+        <option value="5">Medium (5px)</option>
+        <option value="7">Large (7px)</option>
+      </select>
+
+      <label class="qs-checkbox-row">
+        <input type="checkbox" id="chkFilterZeros"/>
+        Hide values &le;
+        <input type="number" id="txtFilterThreshold" value="0" step="any"/>
+        <span class="qs-help-inline">(downtime filter)</span>
+      </label>
+
+      <label class="qs-checkbox-row">
+        <input type="checkbox" id="chkShowStats"/>
+        Show statistics summary below chart
+      </label>
     </section>
 
-    <!-- ============ DATA SERIES ============ -->
+    <!-- ============ 2. REFERENCE LINES ============ -->
     <section class="qs-card">
-      <h2>2. Data Series</h2>
+      <h2>2. Reference Lines <span class="qs-h2-sub">(optional)</span></h2>
+      <p class="qs-help">Horizontal lines for spec limits, targets, alarms, etc.</p>
+      <div id="refLinesList"></div>
+      <button class="qs-secondary-btn" id="btnAddRefLine">+ Add Reference Line</button>
+    </section>
+
+    <!-- ============ 3. DATA SERIES ============ -->
+    <section class="qs-card">
+      <h2>3. Data Series</h2>
       <p class="qs-help">Click one cell for X and one for Y &mdash; we auto-extend to the last used row.</p>
       <div id="seriesList"></div>
       <button class="qs-secondary-btn" id="btnAddSeries">+ Add Series</button>
@@ -60,7 +88,7 @@
     <div id="status" class="qs-status"></div>
   </div>
 
-  <!-- Series row template (cloned in JS) -->
+  <!-- Series row template -->
   <template id="seriesTemplate">
     <div class="qs-series">
       <div class="qs-series-head">
@@ -89,7 +117,29 @@
           <option value="diamond">&#9670; Diamond</option>
           <option value="triangle">&#9650; Triangle</option>
         </select>
+        <label>Trendline</label>
+        <select class="qs-trendline">
+          <option value="none" selected>None</option>
+          <option value="linear">Linear</option>
+          <option value="poly2">Polynomial (2)</option>
+          <option value="log">Logarithmic</option>
+          <option value="exp">Exponential</option>
+          <option value="power">Power</option>
+        </select>
       </div>
+    </div>
+  </template>
+
+  <!-- Reference line row template -->
+  <template id="refLineTemplate">
+    <div class="qs-refline">
+      <input type="text" class="qs-refline-label" placeholder="Label (e.g. Max Spec)"/>
+      <input type="number" class="qs-refline-value" placeholder="Value" step="any"/>
+      <div class="qs-refline-color-wrap">
+        <button type="button" class="qs-refline-color-btn" title="Pick color"></button>
+        <div class="qs-refline-color-popup"></div>
+      </div>
+      <button class="qs-trash qs-refline-trash" title="Remove">&#128465;</button>
     </div>
   </template>
 
