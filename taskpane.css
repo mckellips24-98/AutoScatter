@@ -288,3 +288,24 @@ button { font-family: inherit; cursor: pointer; }
 }
 .qs-toast.hide { opacity: 0; }
 .qs-toast.error { background: var(--qs-danger); }
+
+/* v1.3.2: per-series options */
+.qs-series-options {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+.qs-inline-check {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 11px;
+  color: var(--qs-text-soft);
+  font-weight: 500;
+  cursor: pointer;
+}
+.qs-inline-check input[type="checkbox"] {
+  width: 13px;
+  height: 13px;
+  cursor: pointer;
+}
