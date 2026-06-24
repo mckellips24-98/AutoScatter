@@ -1,0 +1,98 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8"/>
+  <meta http-equiv="X-UA-Compatible" content="IE=edge"/>
+  <title>AutoScatter</title>
+  <script src="https://appsforoffice.microsoft.com/lib/1/hosted/office.js"></script>
+  <link rel="stylesheet" href="taskpane.css"/>
+</head>
+<body>
+  <div class="qs-app">
+    <header class="qs-header">
+      <h1>AutoScatter</h1>
+      <p class="qs-sub">Build clean scatter plots &mdash; fast.</p>
+    </header>
+
+    <!-- ============ CHART SETUP ============ -->
+    <section class="qs-card">
+      <h2>1. Chart Setup</h2>
+
+      <label class="qs-label">Chart Title</label>
+      <div class="qs-input-row">
+        <input type="text" id="txtTitle" placeholder="My chart title"/>
+        <button class="qs-bind-btn" data-target="txtTitle" title="Bind to selected cell">&#128205;</button>
+      </div>
+
+      <label class="qs-label">X-Axis Label</label>
+      <div class="qs-input-row">
+        <input type="text" id="txtXLabel" placeholder="Time" value="Time"/>
+        <button class="qs-bind-btn" data-target="txtXLabel" title="Bind to selected cell">&#128205;</button>
+      </div>
+
+      <label class="qs-label">Y-Axis Label</label>
+      <div class="qs-input-row">
+        <input type="text" id="txtYLabel" placeholder="Value"/>
+        <button class="qs-bind-btn" data-target="txtYLabel" title="Bind to selected cell">&#128205;</button>
+      </div>
+
+      <label class="qs-label">Output Cell (where the chart goes)</label>
+      <div class="qs-input-row">
+        <input type="text" id="txtOutput" placeholder="Click 'Pick cell' &rarr;" readonly/>
+        <button class="qs-pick-btn" id="btnPickOutput">Pick cell</button>
+      </div>
+    </section>
+
+    <!-- ============ DATA SERIES ============ -->
+    <section class="qs-card">
+      <h2>2. Data Series</h2>
+      <p class="qs-help">Click one cell for X and one for Y &mdash; we auto-extend to the last used row.</p>
+      <div id="seriesList"></div>
+      <button class="qs-secondary-btn" id="btnAddSeries">+ Add Series</button>
+    </section>
+
+    <!-- ============ ACTIONS ============ -->
+    <section class="qs-actions">
+      <button class="qs-primary-btn" id="btnCreate">Create Chart</button>
+      <button class="qs-secondary-btn" id="btnCopyImage" disabled>Copy Chart as Image</button>
+    </section>
+
+    <div id="status" class="qs-status"></div>
+  </div>
+
+  <!-- Series row template (cloned in JS) -->
+  <template id="seriesTemplate">
+    <div class="qs-series">
+      <div class="qs-series-head">
+        <span class="qs-color-dot"></span>
+        <input type="text" class="qs-series-name" placeholder="Series name"/>
+        <button class="qs-bind-btn qs-bind-name" title="Bind name to selected cell">&#128205;</button>
+        <button class="qs-trash" title="Remove series">&#128465;</button>
+      </div>
+      <div class="qs-series-grid">
+        <label>X (time)</label>
+        <div class="qs-input-row">
+          <input type="text" class="qs-x-range" placeholder="Click 'Pick' &rarr;" readonly/>
+          <button class="qs-pick-btn qs-pick-x">Pick</button>
+        </div>
+        <label>Y column</label>
+        <div class="qs-input-row">
+          <input type="text" class="qs-y-range" placeholder="Click 'Pick' &rarr;" readonly/>
+          <button class="qs-pick-btn qs-pick-y">Pick</button>
+        </div>
+        <label>Color</label>
+        <div class="qs-color-picker"></div>
+        <label>Marker</label>
+        <select class="qs-marker">
+          <option value="circle">&#9679; Circle</option>
+          <option value="square">&#9632; Square</option>
+          <option value="diamond">&#9670; Diamond</option>
+          <option value="triangle">&#9650; Triangle</option>
+        </select>
+      </div>
+    </div>
+  </template>
+
+  <script src="taskpane.js"></script>
+</body>
+</html>
